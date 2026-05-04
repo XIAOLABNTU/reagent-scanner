@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <title>试剂 CAS 自动识别记录</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      padding: 16px;
+      max-width: 800px;
+      margin: auto;
+      background: #f7f7f7;
+    }
+    h2 {
+      text-align: center;
+    }
+    button, input {
+      font-size: 16px;
+      padding: 10px;
+      margin: 6px 0;
+      width: 100%;
+      box-sizing: border-box;
+    }
+    img {
+      max-width: 100%;
+      margin-top: 10px;
+      border: 1px solid #ccc;
+    }
+    textarea {
+      width: 100%;
+      height: 120px;
+      margin-top: 10px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: white;
+      margin-top: 15px;
+      font-size: 14px;
+    }
+    th, td {
+      border: 1px solid #ddd;
+      padding: 6px;
+      word-break: break-word;
+    }
+    th {
+      background: #eee;
+    }
+    .status {
+      margin: 10px 0;
+      color: #333;
+      font-weight: bold;
+    }
+  </style>
+</head>
+
+<body>
+  <h2>试剂 CAS 自动识别记录</h2>
+
+  <input type="file" accept="image/*" capture="environment" id="imageInput" />
+
+  <img id="preview" />
+
+  <button onclick="runOCR()">识别 CAS 并查询试剂名称</button>
+
+  <div class="status" id="status">等待拍照...</div>
+
+  <label>OCR 原始识别文字：</label>
+  <textarea id="ocrText"></textarea>
+
+  <label>CAS 号：</label>
+  <input id="casInput" placeholder="例如 67-64-1" />
+
+  <label>试剂名称：</label>
+  <input id="nameInput" placeholder="自动查询或手动输入" />
+
+  <label>备注 / 位置 / 数量：</label>
+  <input id="noteInput" placeholder="例如 Flammable cabinet A, 500 mL" />
+
+  <button onclick="addRecord()">加入记录</button>
+  <button onclick="exportExcel()">导出 Excel</button>
+
+  <table id="recordTable">
+    <thead>
+      <tr>
+        <th>时间</th>
+        <th>CAS</th>
+        <th>试剂名称</th>
+        <th>备注</th>
+        <th>OCR文字</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+<script>
+let selectedImage = null;
+let records = [];
+
+const imageInput = document.getElementById("imageInput");
+const preview = document.getElementById("preview");
+const statusDiv = document.getElementById("status");
+
+imageInput.addEventListener("change", function(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  selectedImage = file;
+  preview.src = URL.createObjectURL(file);
+  statusDiv.innerText = "图片已选择，可以开始识别。";
+});
+
+function normalizeText(text) {
+  return text
+    .replace(/[–—−]/g, "-")
+    .replace(/\s+/g, " ")
+    .replace(/CAS\s*(No\.?|#|Number)?/gi, "CAS ");
+}
+
+function isValidCAS(cas) {
+  const parts = cas.split("-");
+  if (parts.length !== 3) return false;
+
+  const body = parts[0] + parts[1];
+  const checkDigit = parseInt(parts[2], 10);
+
+  let sum = 0;
+  const reversed = body.split("").reverse();
+
+  for (let i = 0; i < reversed.length; i++) {
+    sum += parseInt(reversed[i], 10) * (i + 1);
+  }
+
+  return sum % 10 === checkDigit;
+}
+
+function extractCAS(text) {
+  const normalized = normalizeText(text);
+
+  const regex = /\b\d{2,7}[-\s]?\d{2}[-\s]?\d\b/g;
+  const matches = normalized.match(regex) || [];
+
+  const cleaned = matches.map(x =>
+    x.replace(/\s+/g, "-")
+     .replace(/^(\d{2,7})-?(\d{2})-?(\d)$/, "$1-$2-$3")
+  );
+
+  const valid = cleaned.filter(isValidCAS);
+
+  return [...new Set(valid)];
+}
+
+async function lookupNameFromPubChem(cas) {
+  try {
+    const url = `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encodeURIComponent(cas)}/synonyms/JSON`;
+    const response = await fetch(url);
+
+    if (!response.ok) {
+      return "";
+    }
+
+    const data = await response.json();
+    const synonyms = data.InformationList.Information[0].Synonym || [];
+
+    // 优先选一个不像 CAS 号的名称
+    const name = synonyms.find(s => !/^\d{2,7}-\d{2}-\d$/.test(s)) || synonyms[0] || "";
+
+    return name;
+  } catch (error) {
+    console.error(error);
+    return "";
+  }
+}
+
+async function runOCR() {
+  if (!selectedImage) {
+    alert("请先拍照或选择图片。");
+    return;
+  }
+
+  statusDiv.innerText = "正在 OCR 识别，请稍等...";
+
+  try {
+    const result = await Tesseract.recognize(selectedImage, "eng", {
+      logger: m => {
+        if (m.status) {
+          statusDiv.innerText = `OCR状态：${m.status} ${Math.round((m.progress || 0) * 100)}%`;
+        }
+      }
+    });
+
+    const text = result.data.text;
+    document.getElementById("ocrText").value = text;
+
+    const casList = extractCAS(text);
+
+    if (casList.length === 0) {
+      statusDiv.innerText = "没有识别到有效 CAS 号，请调整光线或手动输入。";
+      return;
+    }
+
+    const cas = casList[0];
+    document.getElementById("casInput").value = cas;
+
+    statusDiv.innerText = `识别到 CAS：${cas}，正在查询试剂名称...`;
+
+    const name = await lookupNameFromPubChem(cas);
+    document.getElementById("nameInput").value = name || "";
+
+    if (name) {
+      statusDiv.innerText = `完成：${cas} / ${name}`;
+    } else {
+      statusDiv.innerText = `识别到 CAS：${cas}，但未能自动查询名称，请手动确认。`;
+    }
+
+  } catch (error) {
+    console.error(error);
+    statusDiv.innerText = "OCR 失败，请重试或更换图片。";
+  }
+}
+
+function addRecord() {
+  const cas = document.getElementById("casInput").value.trim();
+  const name = document.getElementById("nameInput").value.trim();
+  const note = document.getElementById("noteInput").value.trim();
+  const ocrText = document.getElementById("ocrText").value.trim();
+
+  if (!cas) {
+    alert("请填写或识别 CAS 号。");
+    return;
+  }
+
+  if (!isValidCAS(cas)) {
+    const confirmAdd = confirm("CAS 校验位可能不正确，是否仍然加入记录？");
+    if (!confirmAdd) return;
+  }
+
+  const record = {
+    时间: new Date().toLocaleString(),
+    CAS: cas,
+    试剂名称: name,
+    备注: note,
+    OCR文字: ocrText
+  };
+
+  records.push(record);
+  renderTable();
+
+  document.getElementById("casInput").value = "";
+  document.getElementById("nameInput").value = "";
+  document.getElementById("noteInput").value = "";
+  document.getElementById("ocrText").value = "";
+  imageInput.value = "";
+  preview.src = "";
+
+  statusDiv.innerText = "已加入记录。";
+}
+
+function renderTable() {
+  const tbody = document.querySelector("#recordTable tbody");
+  tbody.innerHTML = "";
+
+  records.forEach(r => {
+    const row = document.createElement("tr");
+    row.innerHTML = `
+      <td>${escapeHtml(r.时间)}</td>
+      <td>${escapeHtml(r.CAS)}</td>
+      <td>${escapeHtml(r.试剂名称)}</td>
+      <td>${escapeHtml(r.备注)}</td>
+      <td>${escapeHtml(r.OCR文字.substring(0, 120))}</td>
+    `;
+    tbody.appendChild(row);
+  });
+}
+
+function exportExcel() {
+  if (records.length === 0) {
+    alert("还没有记录。");
+    return;
+  }
+
+  const worksheet = XLSX.utils.json_to_sheet(records);
+  const workbook = XLSX.utils.book_new();
+
+  XLSX.utils.book_append_sheet(workbook, worksheet, "Reagents");
+
+  const filename = "reagent_inventory_" + new Date().toISOString().slice(0,10) + ".xlsx";
+  XLSX.writeFile(workbook, filename, { compression: true });
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+</script>
+
+</body>
+</html>
